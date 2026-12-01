@@ -23,6 +23,10 @@ locals {
       { desc = "Call audio from the branch", proto = "udp", from = 10000, to = 20000, cidr = local.vpcs.branch.cidr },
       { desc = "Call audio from WireGuard softphones", proto = "udp", from = 10000, to = 20000, cidr = local.wireguard_cidr },
     ]
+    siem01 = [
+      { desc = "Syslog from HQ servers", proto = "tcp", from = 514, to = 514, cidr = local.vpcs.hq.cidr },
+      { desc = "Syslog from Branch servers", proto = "tcp", from = 514, to = 514, cidr = local.vpcs.branch.cidr },
+    ]
     carrier01 = [
       { desc = "SIP TLS from sbc01", proto = "tcp", from = 5061, to = 5061, cidr = "${local.servers.sbc01.ip}/32" },
       { desc = "Certificate downloads from sbc01", proto = "tcp", from = 443, to = 443, cidr = "${local.servers.sbc01.ip}/32" },

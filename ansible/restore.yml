@@ -1,0 +1,26 @@
+---
+- name: Restore {{ target }} from its latest backup
+  hosts: "{{ target }}"
+  become: true
+  tasks:
+    - name: Show the backups available
+      ansible.builtin.shell: set -a; . /etc/machport/restic.env; set +a; restic snapshots --compact
+      args:
+        executable: /bin/bash
+      register: snapshots
+      changed_when: false
+
+    - name: List them
+      ansible.builtin.debug:
+        var: snapshots.stdout_lines
+
+    - name: Restore the latest backup over the rebuilt settings
+      ansible.builtin.shell: set -a; . /etc/machport/restic.env; set +a; restic restore latest --target /
+      args:
+        executable: /bin/bash
+
+    - name: Restart Asterisk so it uses the restored settings
+      ansible.builtin.systemd_service:
+        name: asterisk
+        state: restarted
+      when: inventory_hostname in ['pbx01', 'sbc01']

@@ -1,0 +1,256 @@
+---
+
+- name: Goal 7 - siem01 collects the logs and sends alerts
+  hosts: siem01
+  become: true
+  vars:
+    tf_output: "terraform -chdir={{ playbook_dir }}/../terraform output -raw"
+    exec_numbers: >-
+      {{ (ad_users | selectattr('groups', 'defined') | selectattr('groups', 'contains', 'Executives') | map(attribute='phone') | list)
+       + (ad_users | selectattr('groups', 'defined') | selectattr('groups', 'contains', 'Executives') | selectattr('mobile', 'defined') | map(attribute='mobile') | list) }}
+  tasks:
+    - name: Install rsyslog and Python
+      ansible.builtin.apt:
+        name: [rsyslog, python3]
+        state: present
+        lock_timeout: 300
+
+    - name: Receive logs from the other servers on TCP 514, one file per server and program
+      ansible.builtin.copy:
+        dest: /etc/rsyslog.d/10-machport-server.conf
+        mode: "0644"
+        content: |
+          module(load="imtcp")
+          input(type="imtcp" port="514" ruleset="remote")
+          template(name="PerHost" type="string" string="/var/log/remote/%HOSTNAME%/%PROGRAMNAME%.log")
+          ruleset(name="remote") {
+            action(type="omfile" dynaFile="PerHost" createDirs="on")
+          }
+          if $programname == "restic-backup" then {
+            action(type="omfile" file="/var/log/remote/siem01/restic-backup.log")
+          }
+      notify: Restart rsyslog
+
+    - name: Create the Machport folders
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0700"
+      loop: [/etc/machport, /var/lib/machport]
+
+    - name: Write the alert settings (SES login, executives' numbers)
+      ansible.builtin.copy:
+        dest: /etc/machport/alerts.json
+        mode: "0600"
+        content: "{{ {'smtp_host': 'email-smtp.us-east-2.amazonaws.com',
+                      'smtp_user': lookup('ansible.builtin.pipe', tf_output ~ ' ops_key_id'),
+                      'smtp_pass': lookup('ansible.builtin.pipe', tf_output ~ ' ops_smtp_password'),
+                      'from': lookup('ansible.builtin.pipe', tf_output ~ ' alert_email'),
+                      'to': lookup('ansible.builtin.pipe', tf_output ~ ' alert_email'),
+                      'exec_numbers': exec_numbers} | to_nice_json }}"
+      no_log: true
+      notify: Restart alerter
+
+    - name: Install the alerter
+      ansible.builtin.copy:
+        src: files/machport-alerter.py
+        dest: /usr/local/bin/machport-alerter
+        mode: "0755"
+      notify: Restart alerter
+
+    - name: Run the alerter as a service, and the daily report at 07:00
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/{{ item.name }}"
+        mode: "0644"
+        content: "{{ item.content }}"
+      loop:
+        - name: machport-alerter.service
+          content: |
+            [Unit]
+            Description=Machport alerter (Goal 7)
+            After=network-online.target rsyslog.service
+
+            [Service]
+            ExecStart=/usr/local/bin/machport-alerter
+            Restart=always
+            RestartSec=10
+
+            [Install]
+            WantedBy=multi-user.target
+        - name: machport-report.service
+          content: |
+            [Unit]
+            Description=Machport daily report (Goal 7)
+
+            [Service]
+            Type=oneshot
+            ExecStart=/usr/local/bin/machport-alerter --report
+        - name: machport-report.timer
+          content: |
+            [Unit]
+            Description=Send the Machport daily report every morning
+
+            [Timer]
+            OnCalendar=*-*-* 07:00:00
+            Persistent=true
+
+            [Install]
+            WantedBy=timers.target
+      loop_control:
+        label: "{{ item.name }}"
+      notify: Restart alerter
+
+    - name: Start the alerter and the report timer
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        state: started
+        enabled: true
+        daemon_reload: true
+      loop: [machport-alerter.service, machport-report.timer]
+
+  handlers:
+    - name: Restart rsyslog
+      ansible.builtin.service:
+        name: rsyslog
+        state: restarted
+
+    - name: Restart alerter
+      ansible.builtin.systemd_service:
+        name: machport-alerter
+        state: restarted
+        daemon_reload: true
+
+- name: Goal 7 - office servers send their logs to siem01
+  hosts: linux:!siem01
+  become: true
+  tasks:
+    - name: Office servers only
+      when: site in ['hq', 'branch']
+      block:
+        - name: Forward every log to siem01 (queued on disk if siem01 is down)
+          ansible.builtin.copy:
+            dest: /etc/rsyslog.d/90-siem01.conf
+            mode: "0644"
+            content: |
+              *.* action(type="omfwd" target="10.10.30.10" port="514" protocol="tcp"
+                         queue.type="LinkedList" queue.filename="siem01" queue.saveOnShutdown="on"
+                         action.resumeRetryCount="-1")
+          notify: Restart rsyslog
+
+        - name: Also send the Asterisk and fail2ban log files (pbx01 and sbc01)
+          ansible.builtin.copy:
+            dest: /etc/rsyslog.d/20-voip-files.conf
+            mode: "0644"
+            content: |
+              module(load="imfile")
+              input(type="imfile" File="/var/log/asterisk/messages.log" Tag="asterisk" Facility="local0")
+              input(type="imfile" File="/var/log/fail2ban.log" Tag="fail2ban" Facility="local0")
+          when: inventory_hostname in ['pbx01', 'sbc01']
+          notify: Restart rsyslog
+
+  handlers:
+    - name: Restart rsyslog
+      ansible.builtin.service:
+        name: rsyslog
+        state: restarted
+
+- name: Goal 8 - nightly restic backups to S3
+  hosts: pbx01:sbc01:siem01:edge01:branchedge01:carrier01
+  become: true
+  vars:
+    tf_output: "terraform -chdir={{ playbook_dir }}/../terraform output -raw"
+    backup_paths:
+      pbx01: [/etc/asterisk, /var/lib/asterisk, /var/spool/asterisk]
+      sbc01: [/etc/asterisk, /var/lib/asterisk]
+      carrier01: [/etc/kamailio, /opt, /etc/ssl/private]
+      siem01: [/etc/machport, /var/lib/machport, /var/log/remote]
+      edge01: [/etc/swanctl, /etc/frr, /etc/wireguard, /etc/systemd/network, /etc/nftables.conf]
+      branchedge01: [/etc/swanctl, /etc/frr, /etc/systemd/network, /etc/nftables.conf]
+  tasks:
+    - name: Install restic
+      ansible.builtin.apt:
+        name: restic
+        state: present
+        lock_timeout: 300
+
+    - name: Create the Machport settings folder
+      ansible.builtin.file:
+        path: /etc/machport
+        state: directory
+        mode: "0700"
+
+    - name: Write the backup settings (S3 bucket, key, restic password)
+      ansible.builtin.copy:
+        dest: /etc/machport/restic.env
+        mode: "0600"
+        content: |
+          RESTIC_REPOSITORY=s3:s3.us-east-2.amazonaws.com/{{ lookup('ansible.builtin.pipe', tf_output ~ ' backup_bucket') }}/{{ inventory_hostname }}
+          RESTIC_PASSWORD={{ vault_restic_password }}
+          AWS_ACCESS_KEY_ID={{ lookup('ansible.builtin.pipe', tf_output ~ ' ops_key_id') }}
+          AWS_SECRET_ACCESS_KEY={{ lookup('ansible.builtin.pipe', tf_output ~ ' ops_secret') }}
+      no_log: true
+
+    - name: Install the backup script
+      ansible.builtin.copy:
+        dest: /usr/local/bin/machport-backup
+        mode: "0755"
+        content: |
+          #!/bin/bash
+          set -uo pipefail
+          set -a; . /etc/machport/restic.env; set +a
+          paths=()
+          for p in {{ backup_paths[inventory_hostname] | join(' ') }}; do [ -e "$p" ] && paths+=("$p"); done
+          restic cat config > /dev/null 2>&1 || restic init
+          if restic backup --tag nightly "${paths[@]}" && restic forget --keep-daily 7 --keep-weekly 4 --prune; then
+            logger -t restic-backup "backup ok host=$(hostname)"
+          else
+            logger -t restic-backup "backup failed host=$(hostname)"
+            exit 1
+          fi
+
+    - name: Run the backup every night at 02:30
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/{{ item.name }}"
+        mode: "0644"
+        content: "{{ item.content }}"
+      loop:
+        - name: restic-backup.service
+          content: |
+            [Unit]
+            Description=Machport nightly backup (Goal 8)
+            After=network-online.target
+
+            [Service]
+            Type=oneshot
+            ExecStart=/usr/local/bin/machport-backup
+        - name: restic-backup.timer
+          content: |
+            [Unit]
+            Description=Machport nightly backup
+
+            [Timer]
+            OnCalendar=*-*-* 02:30:00
+            RandomizedDelaySec=15m
+            Persistent=true
+
+            [Install]
+            WantedBy=timers.target
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Start the backup timer
+      ansible.builtin.systemd_service:
+        name: restic-backup.timer
+        state: started
+        enabled: true
+        daemon_reload: true
+
+    - name: Take the first backup, only if this server has never been backed up
+      ansible.builtin.shell: |
+        set -a; . /etc/machport/restic.env; set +a
+        restic cat config > /dev/null 2>&1 && exit 0
+        /usr/local/bin/machport-backup && echo "first backup done"
+      args:
+        executable: /bin/bash
+      register: first_backup
+      changed_when: "'first backup done' in first_backup.stdout"

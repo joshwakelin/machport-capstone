@@ -122,3 +122,4 @@
 - import_playbook: vpn.yml
 - import_playbook: directory.yml
 - import_playbook: voip.yml
+- import_playbook: ops.yml

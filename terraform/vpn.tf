@@ -24,7 +24,8 @@ locals {
     for name, s in local.active_servers : name => concat(
       contains(values(local.active_routers), name) ? [aws_security_group.vpn[s.vpc].id] : [],
       s.access == "internal" && contains(keys(local.active_routers), s.vpc) ? [aws_security_group.corp[s.vpc].id] : [],
-      name == "dc01" ? [aws_security_group.directory["hq"].id] : []
+      name == "dc01" ? [aws_security_group.directory["hq"].id] : [],
+      try([aws_security_group.voip[name].id], [])
     )
   }
 }

@@ -1,0 +1,512 @@
+---
+- name: Build Asterisk 22 on pbx01 and sbc01
+  hosts: pbx01:sbc01
+  become: true
+  vars:
+    asterisk_url: https://downloads.asterisk.org/pub/telephony/asterisk/asterisk-22-current.tar.gz
+  tasks:
+    - name: Look for an existing Asterisk install
+      ansible.builtin.stat:
+        path: /usr/sbin/asterisk
+      register: ast_bin
+
+    - name: Check this server can reach the Asterisk download site
+      ansible.builtin.uri:
+        url: "{{ asterisk_url }}"
+        method: HEAD
+        timeout: 20
+      when: not ast_bin.stat.exists
+
+    - name: Install build tools, libraries and fail2ban
+      ansible.builtin.apt:
+        name:
+          - build-essential
+          - pkg-config
+          - autoconf
+          - wget
+          - bzip2
+          - patch
+          - libssl-dev
+          - libncurses-dev
+          - libnewt-dev
+          - libxml2-dev
+          - libsqlite3-dev
+          - uuid-dev
+          - libjansson-dev
+          - libedit-dev
+          - libcurl4-openssl-dev
+          - libsrtp2-dev
+          - libjwt-dev
+          - fail2ban
+          - netcat-openbsd
+        state: present
+        update_cache: true
+        lock_timeout: 300
+
+    - name: Create the asterisk system user
+      ansible.builtin.user:
+        name: asterisk
+        system: true
+        shell: /usr/sbin/nologin
+        home: /var/lib/asterisk
+        create_home: false
+
+    - name: Download, compile and install Asterisk 22 (10 to 20 minutes)
+      ansible.builtin.shell: |
+        set -e
+        rm -rf /usr/src/asterisk
+        mkdir -p /usr/src/asterisk
+        cd /usr/src/asterisk
+        wget -q -O asterisk.tar.gz "{{ asterisk_url }}"
+        tar xzf asterisk.tar.gz --strip-components=1
+        JWT=""
+        pkg-config --atleast-version=1.15.3 libjwt || JWT="--with-libjwt-bundled"
+        ./configure --with-pjproject-bundled $JWT > configure.log 2>&1
+        make menuselect.makeopts > /dev/null
+        make -j"$(nproc)" > make.log 2>&1
+        make install > install.log 2>&1
+        test -f /usr/lib/asterisk/modules/res_pjsip.so
+        test -f /usr/lib/asterisk/modules/res_srtp.so
+        test -f /usr/lib/asterisk/modules/res_stir_shaken.so
+      args:
+        executable: /bin/bash
+        creates: /usr/sbin/asterisk
+      async: 3600
+      poll: 30
+
+    - name: Create the Asterisk folders
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: asterisk
+        group: asterisk
+        mode: "0755"
+      loop:
+        - /etc/asterisk
+        - /var/lib/asterisk
+        - /var/log/asterisk
+        - /var/spool/asterisk
+
+    - name: Give the asterisk user its data, log and spool files
+      ansible.builtin.file:
+        path: "{{ item }}"
+        owner: asterisk
+        group: asterisk
+        recurse: true
+      loop:
+        - /var/lib/asterisk
+        - /var/log/asterisk
+        - /var/spool/asterisk
+
+    - name: Create the folder for the TLS certificate
+      ansible.builtin.file:
+        path: /etc/asterisk/keys
+        state: directory
+        owner: asterisk
+        group: asterisk
+        mode: "0750"
+
+    - name: Create a TLS certificate for this server
+      ansible.builtin.command: >
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 825
+        -subj "/CN={{ inventory_hostname }}.machport.lab"
+        -keyout /etc/asterisk/keys/asterisk.key -out /etc/asterisk/keys/asterisk.crt
+      args:
+        creates: /etc/asterisk/keys/asterisk.crt
+
+    - name: Let Asterisk read the certificate
+      ansible.builtin.file:
+        path: /etc/asterisk/keys
+        owner: asterisk
+        group: asterisk
+        recurse: true
+
+    - name: Write the common Asterisk settings
+      ansible.builtin.copy:
+        dest: "/etc/asterisk/{{ item.name }}"
+        owner: asterisk
+        group: asterisk
+        mode: "0644"
+        content: "{{ item.content }}"
+      loop:
+        - name: asterisk.conf
+          content: |
+            [directories]
+            astetcdir => /etc/asterisk
+            astmoddir => /usr/lib/asterisk/modules
+            astvarlibdir => /var/lib/asterisk
+            astdbdir => /var/lib/asterisk
+            astkeydir => /var/lib/asterisk
+            astdatadir => /var/lib/asterisk
+            astagidir => /var/lib/asterisk/agi-bin
+            astspooldir => /var/spool/asterisk
+            astrundir => /var/run/asterisk
+            astlogdir => /var/log/asterisk
+            astsbindir => /usr/sbin
+        - name: modules.conf
+          content: |
+            [modules]
+            autoload = yes
+        - name: logger.conf
+          content: |
+            [general]
+            dateformat = %F %T
+
+            [logfiles]
+            console => notice,warning,error
+            messages.log => notice,warning,error,security
+        - name: rtp.conf
+          content: |
+            [general]
+            rtpstart = 10000
+            rtpend = 20000
+      loop_control:
+        label: "{{ item.name }}"
+      notify: restart asterisk
+
+    - name: Write a starting stir_shaken.conf (Goal 6 replaces it later)
+      ansible.builtin.copy:
+        dest: /etc/asterisk/stir_shaken.conf
+        owner: asterisk
+        group: asterisk
+        mode: "0644"
+        force: false
+        content: |
+          [verification]
+          global_disable = yes
+
+    - name: Install the Asterisk service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/asterisk.service
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Asterisk PBX
+          After=network-online.target
+          Wants=network-online.target
+
+          [Service]
+          Type=simple
+          User=asterisk
+          Group=asterisk
+          RuntimeDirectory=asterisk
+          ExecStart=/usr/sbin/asterisk -f -C /etc/asterisk/asterisk.conf
+          ExecReload=/usr/sbin/asterisk -rx "core reload"
+          Restart=on-failure
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: restart asterisk
+
+  handlers:
+    - name: restart asterisk
+      ansible.builtin.systemd_service:
+        name: asterisk
+        state: restarted
+        enabled: true
+        daemon_reload: true
+
+- name: pbx01 phone accounts and dialplan
+  hosts: pbx01
+  become: true
+  vars:
+    sbc_ip: 10.10.10.20
+    helpdesk_did: "15199401000"
+    helpdesk_ext: "100"
+    helpdesk_agents: ["100"]
+  tasks:
+    - name: Write pjsip.conf with one TLS + SRTP account per AD user
+      ansible.builtin.copy:
+        dest: /etc/asterisk/pjsip.conf
+        owner: asterisk
+        group: asterisk
+        mode: "0640"
+        content: |
+          [global]
+          type = global
+          endpoint_identifier_order = ip,username
+
+          [transport-tls]
+          type = transport
+          protocol = tls
+          bind = 0.0.0.0:5061
+          cert_file = /etc/asterisk/keys/asterisk.crt
+          priv_key_file = /etc/asterisk/keys/asterisk.key
+          method = tlsv1_2
+
+          [sbc01]
+          type = aor
+          contact = sip:{{ sbc_ip }}:5061;transport=tls
+          qualify_frequency = 30
+
+          [sbc01]
+          type = endpoint
+          transport = transport-tls
+          context = from-sbc
+          disallow = all
+          allow = ulaw,alaw
+          media_encryption = sdes
+          direct_media = no
+          aors = sbc01
+
+          [sbc01]
+          type = identify
+          endpoint = sbc01
+          match = {{ sbc_ip }}
+
+          {% for u in ad_users %}
+          [{{ u.ext }}]
+          type = endpoint
+          transport = transport-tls
+          context = internal
+          disallow = all
+          allow = ulaw,alaw
+          media_encryption = sdes
+          direct_media = no
+          rtp_symmetric = yes
+          force_rport = yes
+          rewrite_contact = yes
+          auth = {{ u.ext }}
+          aors = {{ u.ext }}
+          callerid = "{{ u.first }} {{ u.last }}" <{{ u.ext }}>
+          set_var = DID={{ u.phone }}
+          {% if u.ext | string in helpdesk_agents %}
+          set_var = HELPDESK_AGENT=yes
+          {% endif %}
+
+          [{{ u.ext }}]
+          type = auth
+          auth_type = userpass
+          username = {{ u.ext }}
+          password = {{ lookup('ansible.builtin.password', playbook_dir ~ '/files/sip/' ~ u.ext, length=24, chars=['ascii_letters', 'digits']) }}
+
+          [{{ u.ext }}]
+          type = aor
+          max_contacts = 1
+          remove_existing = yes
+          remove_unavailable = yes
+          qualify_frequency = 60
+
+          {% endfor %}
+      notify: restart asterisk
+
+    - name: Write extensions.conf for internal, outbound and inbound calls
+      ansible.builtin.copy:
+        dest: /etc/asterisk/extensions.conf
+        owner: asterisk
+        group: asterisk
+        mode: "0644"
+        content: |
+          [internal]
+          exten => _[12]XX,1,Dial(PJSIP/${EXTEN},30)
+           same => n,Hangup()
+          exten => _1NXXNXXXXXX,1,Set(CALLERID(num)=${DID})
+           same => n,Dial(PJSIP/${EXTEN}@sbc01,60)
+           same => n,Hangup()
+          exten => _NXXNXXXXXX,1,Goto(1${EXTEN},1)
+          {% for u in ad_users %}
+          exten => {{ u.phone | replace('+', '') }},1,Goto(internal,{{ u.ext }},1)
+          {% endfor %}
+          exten => _7[12]XX,1,GotoIf($["${HELPDESK_AGENT}" = "yes"]?ok)
+           same => n,Hangup(21)
+           same => n(ok),Goto(helpdesk-out,${EXTEN:1},1)
+          exten => _71NXXNXXXXXX,1,GotoIf($["${HELPDESK_AGENT}" = "yes"]?ok)
+           same => n,Hangup(21)
+           same => n(ok),Goto(helpdesk-out,${EXTEN:1},1)
+
+          [helpdesk-out]
+          exten => _[12]XX,1,Set(CALLERID(name)=MACHPORT HELP DESK {{ helpdesk_did[1:4] }}-{{ helpdesk_did[4:7] }}-{{ helpdesk_did[7:] }})
+           same => n,Set(CALLERID(num)={{ helpdesk_did }})
+           same => n,Dial(PJSIP/${EXTEN},30)
+           same => n,Hangup()
+          {% for u in ad_users %}
+          exten => {{ u.phone | replace('+', '') }},1,Goto(helpdesk-out,{{ u.ext }},1)
+          {% endfor %}
+          exten => _1NXXNXXXXXX,1,Set(CALLERID(name)=Machport Help Desk)
+           same => n,Set(CALLERID(num)=+{{ helpdesk_did }})
+           same => n,Dial(PJSIP/${EXTEN}@sbc01,60)
+           same => n,Hangup()
+
+          [from-sbc]
+          exten => _+X.,1,Goto(${EXTEN:1},1)
+          exten => {{ helpdesk_did }},1,Dial(PJSIP/{{ helpdesk_ext }},30)
+           same => n,Hangup()
+          {% for u in ad_users %}
+          exten => {{ u.phone | replace('+', '') }},1,Dial(PJSIP/{{ u.ext }},30)
+           same => n,Hangup()
+          {% endfor %}
+      notify: restart asterisk
+
+    - name: Show the SIP logins for Linphone
+      ansible.builtin.debug:
+        msg: "ext {{ item.ext }}  {{ item.first }} {{ item.last }}  password {{ lookup('ansible.builtin.password', playbook_dir ~ '/files/sip/' ~ item.ext, length=24, chars=['ascii_letters', 'digits']) }}"
+      loop: "{{ ad_users }}"
+      loop_control:
+        label: "{{ item.ext }}"
+      run_once: true
+
+  handlers:
+    - name: restart asterisk
+      ansible.builtin.systemd_service:
+        name: asterisk
+        state: restarted
+        enabled: true
+        daemon_reload: true
+
+- name: sbc01 trunk to carrier01 and pbx01
+  hosts: sbc01
+  become: true
+  vars:
+    carrier_ip: 10.99.1.10
+    pbx_ip: 10.10.20.20
+  tasks:
+    - name: Check whether the Goal 6 policy has been installed
+      ansible.builtin.stat:
+        path: /etc/asterisk/.carrier-old-context
+      register: goal6
+
+    - name: Write pjsip.conf for the two trunks
+      ansible.builtin.copy:
+        dest: /etc/asterisk/pjsip.conf
+        owner: asterisk
+        group: asterisk
+        mode: "0644"
+        content: |
+          [global]
+          type = global
+          endpoint_identifier_order = ip
+
+          [transport-tls]
+          type = transport
+          protocol = tls
+          bind = 0.0.0.0:5061
+          cert_file = /etc/asterisk/keys/asterisk.crt
+          priv_key_file = /etc/asterisk/keys/asterisk.key
+          method = tlsv1_2
+
+          [carrier01]
+          type = aor
+          contact = sip:{{ carrier_ip }}:5061;transport=tls
+          qualify_frequency = 30
+
+          [carrier01]
+          type = endpoint
+          transport = transport-tls
+          {% if goal6.stat.exists %}
+          context = carrier-policy
+          stir_shaken_profile = carrier-verify
+          {% else %}
+          context = from-carrier
+          {% endif %}
+          disallow = all
+          allow = ulaw,alaw
+          media_encryption = sdes
+          direct_media = no
+          aors = carrier01
+
+          [carrier01]
+          type = identify
+          endpoint = carrier01
+          match = {{ carrier_ip }}
+
+          [pbx01]
+          type = aor
+          contact = sip:{{ pbx_ip }}:5061;transport=tls
+          qualify_frequency = 30
+
+          [pbx01]
+          type = endpoint
+          transport = transport-tls
+          context = from-pbx
+          disallow = all
+          allow = ulaw,alaw
+          media_encryption = sdes
+          direct_media = no
+          aors = pbx01
+
+          [pbx01]
+          type = identify
+          endpoint = pbx01
+          match = {{ pbx_ip }}
+
+          [only-carrier-and-pbx]
+          type = acl
+          deny = 0.0.0.0/0.0.0.0
+          permit = {{ carrier_ip }}/255.255.255.255
+          permit = {{ pbx_ip }}/255.255.255.255
+      notify: restart asterisk
+
+    - name: Write extensions.conf to pass calls between carrier01 and pbx01
+      ansible.builtin.copy:
+        dest: /etc/asterisk/extensions.conf
+        owner: asterisk
+        group: asterisk
+        mode: "0644"
+        content: |
+          [from-carrier]
+          exten => _[+0-9].,1,Dial(PJSIP/${EXTEN}@pbx01,60)
+           same => n,Hangup()
+
+          [from-pbx]
+          exten => _[+0-9].,1,Dial(PJSIP/${EXTEN}@carrier01,60)
+           same => n,Hangup()
+
+          #tryinclude extensions_policy.conf
+      notify: restart asterisk
+
+  handlers:
+    - name: restart asterisk
+      ansible.builtin.systemd_service:
+        name: asterisk
+        state: restarted
+        enabled: true
+        daemon_reload: true
+
+- name: Start Asterisk, turn on fail2ban, and check
+  hosts: pbx01:sbc01
+  become: true
+  tasks:
+    - name: Make sure Asterisk is running and starts at boot
+      ansible.builtin.systemd_service:
+        name: asterisk
+        state: started
+        enabled: true
+        daemon_reload: true
+
+    - name: Wait for the Asterisk log file
+      ansible.builtin.wait_for:
+        path: /var/log/asterisk/messages.log
+        timeout: 60
+
+    - name: Ban IPs that keep failing SIP logins
+      ansible.builtin.copy:
+        dest: /etc/fail2ban/jail.d/asterisk.local
+        mode: "0644"
+        content: |
+          [asterisk]
+          enabled = true
+          filter = asterisk
+          backend = auto
+          port = 5061
+          protocol = tcp
+          logpath = /var/log/asterisk/messages.log
+          maxretry = 5
+          findtime = 600
+          bantime = 3600
+      register: jail
+
+    - name: Restart fail2ban when its settings change
+      ansible.builtin.systemd_service:
+        name: fail2ban
+        state: restarted
+        enabled: true
+      when: jail.changed
+
+    - name: List the SIP trunks and phones
+      ansible.builtin.command: asterisk -rx "pjsip show endpoints"
+      register: endpoints
+      changed_when: false
+
+    - name: Show them
+      ansible.builtin.debug:
+        var: endpoints.stdout_lines

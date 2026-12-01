@@ -64,6 +64,14 @@ resource "aws_route_table" "public" {
     }
   }
 
+  dynamic "route" {
+    for_each = contains(keys(local.sip_trunk_routes), each.key) ? [local.sip_trunk_routes[each.key]] : []
+    content {
+      cidr_block                = route.value
+      vpc_peering_connection_id = aws_vpc_peering_connection.sip[0].id
+    }
+  }
+
   tags = { Name = "${each.key}-public" }
 }
 

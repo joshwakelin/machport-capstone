@@ -16,3 +16,4 @@ ansible/inventory.ini
 
 # macOS
 .DS_Store
+ansible/files/sip/

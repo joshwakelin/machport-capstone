@@ -25,7 +25,7 @@ CROSS_SITE_TARGET = {"hq": "10.20.10.20", "branch": "10.10.20.20"}
 ANSIBLE_ENV = dict(os.environ, ANSIBLE_NOCOLOR="1", ANSIBLE_FORCE_COLOR="0",
                    ANSIBLE_DEPRECATION_WARNINGS="False")
 
-COLOR = sys.stdout.isatty()
+COLOR = False
 LABELS = {"ok": "32", "fail": "31", "warn": "33", "skip": "36"}
 counts = {k: 0 for k in LABELS}
 

@@ -1,6 +1,3 @@
-"""mp-sync: updates admin_cidr in terraform.tfvars and the server ips in
-~/.ssh/config. other entries in ~/.ssh/config are kept; the old copy is
-saved as ~/.ssh/config.bak. safe to run any time."""
 import json
 import os
 import re
@@ -13,9 +10,7 @@ TF_DIR = os.path.join(ROOT, "terraform")
 TFVARS = os.path.join(TF_DIR, "terraform.tfvars")
 SSH_CONFIG = os.path.expanduser("~/.ssh/config")
 
-# Servers reached by SSH directly from the host machine
 DIRECT = ["edge01", "branchedge01", "carrier01", "world01"]
-# Host patterns this script owns in ~/.ssh/config
 OURS = set(DIRECT) | {"10.10.*", "10.20.*"}
 START = "# >>> machport (managed by mp-sync) >>>"
 END = "# <<< machport <<<"
@@ -95,13 +90,10 @@ def machport_block(ips):
 
 
 def merge(old_lines, block):
-    """Put the Machport block into the SSH config, keeping everything else."""
     if START in old_lines and END in old_lines:
         i, j = old_lines.index(START), old_lines.index(END)
         return old_lines[:i] + block + old_lines[j + 1:]
 
-    # First run: remove the hand-typed Machport entries and put the
-    # managed block where the first one was.
     kept, insert_at, skipping = [], None, False
     for line in old_lines:
         m = re.match(r"\s*(host|match)\s+(.*?)\s*$", line, re.I)
@@ -113,7 +105,6 @@ def merge(old_lines, block):
         if not skipping:
             kept.append(line)
     if insert_at is None:
-        # No old entries: go above the first Host/Match line so these take priority
         insert_at = next((n for n, l in enumerate(kept)
                           if re.match(r"\s*(host|match)\s", l, re.I)), len(kept))
     while insert_at > 0 and kept[insert_at - 1].strip() == "" and insert_at == len(kept):
@@ -158,8 +149,6 @@ def sync_ssh_config(ips):
 def main():
     sync_admin_cidr(my_public_ip())
     ips = server_ips()
-    if not ips:
-        fail("no servers built. run terraform apply first.")
     sync_ssh_config(ips)
     print("done")
 

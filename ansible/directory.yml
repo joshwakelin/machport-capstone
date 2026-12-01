@@ -112,6 +112,15 @@
         label: "{{ item.name }}"
       become: true
 
+    - name: Remove staff accounts that are not in the list
+      ansible.windows.win_shell: |
+        $keep = '{{ ad_users | map(attribute="sam") | join(",") }}'.Split(',')
+        $gone = Get-ADUser -SearchBase '{{ staff_ou }}' -Filter * | Where-Object { $keep -notcontains $_.SamAccountName }
+        foreach ($u in $gone) { Remove-ADUser -Identity $u -Confirm:$false; 'removed ' + $u.SamAccountName }
+      become: true
+      register: removed
+      changed_when: "'removed' in removed.stdout"
+
     - name: Create the staff accounts with their phone numbers
       microsoft.ad.user:
         name: "{{ item.first }} {{ item.last }}"

@@ -13,49 +13,49 @@ ad_groups:
   - { name: Remote-Access, description: May connect with WireGuard }
 
 ad_users:
-  - sam: it.helpdesk
-    first: IT
-    last: Help Desk
-    title: IT Help Desk (shared desk line)
-    phone: "+15195550100"
+  - sam: jwakelin
+    first: Joshua
+    last: Wakelin
+    title: IT Help Desk
+    phone: "+15199401100"
     ext: "100"
-    groups: [Voice-Users]
-  - sam: achen
-    first: Avery
-    last: Chen
+    groups: [Voice-Users, Voice-LongDistance, Remote-Access]
+  - sam: jantonelli
+    first: Jasmine
+    last: Antonelli
     title: Chief Executive Officer
-    phone: "+15195550101"
+    phone: "+15199401101"
     ext: "101"
-    mobile: "+15195550181"
+    mobile: "+15199401801"
     groups: [Voice-Users, Voice-LongDistance, Voice-International, Executives, Remote-Access]
-  - sam: jpatel
-    first: Jordan
-    last: Patel
+  - sam: bsprout
+    first: Brussel
+    last: Sprout
     title: Chief Financial Officer
-    phone: "+15195550102"
+    phone: "+15199401102"
     ext: "102"
-    mobile: "+15195550182"
+    mobile: "+15199401802"
     groups: [Voice-Users, Voice-LongDistance, Executives, Remote-Access]
-  - sam: tbrooks
-    first: Taylor
-    last: Brooks
+  - sam: sberry
+    first: Straw
+    last: Berry
     title: Accounts Payable
-    phone: "+15195550110"
+    phone: "+15199401110"
     ext: "110"
     groups: [Voice-Users, Voice-LongDistance]
-  - sam: rkim
-    first: Riley
-    last: Kim
+  - sam: bberry
+    first: Blue
+    last: Berry
     title: Dispatcher (works from home)
-    phone: "+15195550120"
+    phone: "+15199401120"
     ext: "120"
-    mobile: "+15195550190"
+    mobile: "+15199401820"
     groups: [Voice-Users, Remote-Access]
-  - sam: mlee
-    first: Morgan
-    last: Lee
+  - sam: kfruit
+    first: Kiwi
+    last: Fruit
     title: Branch Manager, Surrey
-    phone: "+16045550201"
+    phone: "+15199401501"
     ext: "201"
-    mobile: "+16045550281"
+    mobile: "+15199401851"
     groups: [Voice-Users, Voice-LongDistance]
